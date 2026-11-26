@@ -556,8 +556,10 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::pressured() || crate::residency::critical_commit() {
         trim_spare_chunks();
+        send::trim_spare();
+        crate::list::trim_idle();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -6575,6 +6577,12 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+    }
+
+    /// Marks a newly acquired host list as used (reset for recording),
+    /// matching [`Self::reset`] for `LISTS[3]` accounting.
+    pub(crate) fn mark_used(&self) {
+        self._alive.used();
     }
 
     /// Only after the list's last submission finished (every one is waited

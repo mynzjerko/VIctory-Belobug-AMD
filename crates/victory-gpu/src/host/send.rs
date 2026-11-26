@@ -119,8 +119,27 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+fn spare_limit(card: bool, limited: bool, pressured: bool, critical: bool) -> u64 {
+    if card {
+        256 << 20
+    } else if critical {
+        0
+    } else if pressured {
+        64 << 20
+    } else if limited {
+        256 << 20
+    } else {
+        768 << 20
+    }
+}
+
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    spare_limit(
+        on_card(),
+        crate::residency::limited_host_ram(),
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    )
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -161,12 +180,38 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let limit = kept();
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        while total > limit && !spare.is_empty() {
+            let removed = spare.remove(0);
+            total -= removed.size;
+            freed.push(removed);
+        }
     }
+    // Drop D3D12 upload buffers outside the lock.
+    drop(freed);
+}
+
+/// Drops spare send buffers past the current memory-pressure budget.
+pub(super) fn trim_spare() {
+    let limit = kept();
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        while total > limit && !spare.is_empty() {
+            let removed = spare.remove(0);
+            total -= removed.size;
+            freed.push(removed);
+        }
+    }
+    drop(freed);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -335,5 +380,21 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spare_limit;
+
+    #[test]
+    fn spare_limit_scales_with_host_ram_and_pressure() {
+        assert_eq!(spare_limit(false, false, false, false), 768 << 20);
+        assert_eq!(spare_limit(false, true, false, false), 256 << 20);
+        assert_eq!(spare_limit(false, false, true, false), 64 << 20);
+        assert_eq!(spare_limit(false, true, true, false), 64 << 20);
+        assert_eq!(spare_limit(false, false, true, true), 0);
+        assert_eq!(spare_limit(false, false, false, true), 0);
+        assert_eq!(spare_limit(true, true, true, true), 256 << 20);
     }
 }

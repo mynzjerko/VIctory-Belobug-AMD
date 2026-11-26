@@ -164,8 +164,10 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, empty shells without a host list.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Maximum idle back shells kept in [`BACKS`].
+const BACKS_MOST: usize = 128;
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -277,7 +279,16 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            super::release_idle_back(inner.back as This);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_MOST {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                // SAFETY: a boxed `List` created by `back_list`, with no
+                // remaining owner once this `Recording` drops.
+                drop(unsafe { Box::from_raw(inner.back as *mut List) });
+            }
         }
     }
 }
@@ -292,16 +303,14 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// An empty back list shell (its host list is attached on the first `RESET`).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed(kind, std::ptr::null(), false, false)).cast_const().cast()
 }
 
 fn start() {
