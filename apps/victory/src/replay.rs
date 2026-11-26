@@ -214,6 +214,18 @@ pub(crate) struct Replay {
     view_limit: u32,
     #[arg(long, default_value_t = 0)]
     raw_views: u32,
+    /// With --retranslate: widest host wave (`VICTORY_HOST_WAVE` /
+    /// `VICTORY_HOST_MAX_WAVE`, default 64; 0: unknown).
+    #[arg(long)]
+    host_wave: Option<u32>,
+    /// With --retranslate: translate for an AMD RDNA host (overrides
+    /// `VICTORY_HOST_RDNA`; default when neither is set: on).
+    #[arg(long, conflicts_with = "no_host_rdna")]
+    host_rdna: bool,
+    /// With --retranslate: translate for a non-RDNA host (overrides
+    /// `VICTORY_HOST_RDNA`).
+    #[arg(long, conflicts_with = "host_rdna")]
+    no_host_rdna: bool,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -249,7 +261,20 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views);
+        let rdna = match (r.host_rdna, r.no_host_rdna) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+            (true, true) => unreachable!("clap enforces mutual exclusion"),
+        };
+        return retranslate(
+            &r.folder,
+            into,
+            r.view_limit,
+            r.raw_views,
+            r.host_wave,
+            rdna,
+        );
     }
     let until = match &r.until {
         Some(text) => Some(
@@ -433,8 +458,36 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetranslateHost {
+    wave: u32,
+    rdna: bool,
+}
+
+fn resolve_retranslate_host(
+    flag_wave: Option<u32>,
+    flag_rdna: Option<bool>,
+    env_wave: Option<&str>,
+    env_wave_alias: Option<&str>,
+    env_rdna: Option<&std::ffi::OsStr>,
+    warn: impl FnOnce(String),
+) -> RetranslateHost {
+    let wave = flag_wave
+        .or_else(|| crate::translate::host_wave::select(env_wave, env_wave_alias, warn))
+        .unwrap_or(64);
+    let rdna = flag_rdna.unwrap_or_else(|| env_rdna.is_none_or(|v| v == "1"));
+    RetranslateHost { wave, rdna }
+}
+
 /// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
+fn retranslate(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    view_limit: u32,
+    raw_views: u32,
+    host_wave: Option<u32>,
+    host_rdna: Option<bool>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
@@ -465,8 +518,16 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    let host = resolve_retranslate_host(
+        host_wave,
+        host_rdna,
+        std::env::var("VICTORY_HOST_WAVE").ok().as_deref(),
+        std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
+        std::env::var_os("VICTORY_HOST_RDNA").as_deref(),
+        |message| eprintln!("{message}"),
+    );
+    victory_shader::emit::set_host_max_wave(host.wave);
+    victory_shader::emit::set_host_rdna(host.rdna);
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
@@ -489,12 +550,40 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
-    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    let done = done.into_inner();
+    let elapsed = started.elapsed().as_secs_f64();
+    let rdna = if host.rdna { "rdna" } else { "non-rdna" };
+    tracing::info!(
+        translated = done,
+        total = all.len(),
+        host_wave = host.wave,
+        host_rdna = host.rdna,
+        view_limit,
+        raw_views,
+        "retranslate finished"
+    );
+    println!(
+        "{done} of {} shaders translated (host wave {}, {rdna}), {elapsed:.1} s",
+        all.len(),
+        host.wave
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
+    use clap::Parser;
+
+    use super::{Replay, RetranslateHost, resolve_retranslate_host};
+
+    #[derive(Parser)]
+    struct ReplayCli {
+        #[command(flatten)]
+        replay: Replay,
+    }
+
     #[test]
     fn ranges() {
         assert_eq!(super::range("3..7"), Some((3, 7)));
@@ -503,5 +592,141 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    #[test]
+    fn retranslate_host_defaults_and_env() {
+        let mut warn = None;
+        assert_eq!(
+            resolve_retranslate_host(None, None, None, None, None, |m| warn = Some(m)),
+            RetranslateHost { wave: 64, rdna: true }
+        );
+        assert_eq!(warn, None);
+
+        assert_eq!(
+            resolve_retranslate_host(
+                None,
+                None,
+                Some("32"),
+                None,
+                Some(OsStr::new("0")),
+                |_| {}
+            ),
+            RetranslateHost { wave: 32, rdna: false }
+        );
+
+        let mut alias_warn = None;
+        assert_eq!(
+            resolve_retranslate_host(
+                None,
+                None,
+                None,
+                Some("32"),
+                Some(OsStr::new("1")),
+                |m| alias_warn = Some(m)
+            ),
+            RetranslateHost { wave: 32, rdna: true }
+        );
+        assert_eq!(
+            alias_warn.as_deref(),
+            Some("using VICTORY_HOST_MAX_WAVE=32 (alias for VICTORY_HOST_WAVE)")
+        );
+
+        let mut conflict_warn = None;
+        assert_eq!(
+            resolve_retranslate_host(
+                None,
+                None,
+                Some("32"),
+                Some("64"),
+                None,
+                |m| conflict_warn = Some(m)
+            ),
+            RetranslateHost { wave: 32, rdna: true }
+        );
+        assert_eq!(
+            conflict_warn.as_deref(),
+            Some("using VICTORY_HOST_WAVE=32 over VICTORY_HOST_MAX_WAVE=64")
+        );
+
+        assert_eq!(
+            resolve_retranslate_host(None, None, Some("0"), Some("64"), None, |_| {}),
+            RetranslateHost { wave: 0, rdna: true }
+        );
+        assert_eq!(
+            resolve_retranslate_host(None, None, Some("bad"), None, None, |_| {}),
+            RetranslateHost { wave: 64, rdna: true }
+        );
+    }
+
+    #[test]
+    fn retranslate_host_flags_override_env() {
+        let mut warn = None;
+        assert_eq!(
+            resolve_retranslate_host(
+                Some(32),
+                Some(false),
+                Some("64"),
+                Some("64"),
+                Some(OsStr::new("1")),
+                |m| warn = Some(m)
+            ),
+            RetranslateHost { wave: 32, rdna: false }
+        );
+        assert_eq!(warn, None);
+
+        assert_eq!(
+            resolve_retranslate_host(
+                Some(0),
+                Some(true),
+                Some("64"),
+                None,
+                Some(OsStr::new("0")),
+                |_| {}
+            ),
+            RetranslateHost { wave: 0, rdna: true }
+        );
+    }
+
+    #[test]
+    fn retranslate_host_cli_flags() {
+        let parsed = ReplayCli::try_parse_from([
+            "replay",
+            "capture",
+            "--retranslate",
+            "out",
+            "--host-wave",
+            "32",
+            "--no-host-rdna",
+        ])
+        .expect("valid retranslate flags");
+        assert_eq!(parsed.replay.host_wave, Some(32));
+        assert!(!parsed.replay.host_rdna);
+        assert!(parsed.replay.no_host_rdna);
+
+        let rdna = ReplayCli::try_parse_from([
+            "replay",
+            "capture",
+            "--retranslate",
+            "out",
+            "--host-rdna",
+        ])
+        .expect("valid --host-rdna");
+        assert_eq!(rdna.replay.host_wave, None);
+        assert!(rdna.replay.host_rdna);
+        assert!(!rdna.replay.no_host_rdna);
+
+        assert!(
+            ReplayCli::try_parse_from([
+                "replay",
+                "capture",
+                "--retranslate",
+                "out",
+                "--host-rdna",
+                "--no-host-rdna",
+            ])
+            .is_err(),
+            "--host-rdna and --no-host-rdna must conflict"
+        );
     }
 }
